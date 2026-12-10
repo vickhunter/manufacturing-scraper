@@ -9,9 +9,10 @@ from unittest.mock import patch
 
 import httpx
 from fastapi.testclient import TestClient
+from shapely.geometry import box
 
 import app
-from geofabrik import ExtractError
+from geofabrik import ExtractError, Region
 
 
 class SearchTests(unittest.TestCase):
@@ -32,7 +33,7 @@ class SearchTests(unittest.TestCase):
     def wait_for_job(self, url):
         for _ in range(100):
             response = self.client.request("GET", url)
-            if response.is_error or response.json()["stage"] == "done":
+            if response.is_error or response.json()["stage"] in {"done", "cancelled"}:
                 return response
             time.sleep(.01)
         self.fail("Search job did not complete")
@@ -111,7 +112,7 @@ class SearchTests(unittest.TestCase):
                 self.assertEqual(chosen.json()["result"]["center"], matches[1])
                 self.wait_for_job(self.start_job(location="example city", radius_km=20))
                 self.assertEqual(places.call_count, 1)
-            self.assertEqual(self.wait_for_job(self.start_job(location="95,2")).status_code, 422)
+            self.assertEqual(self.client.post("/api/search", json={"location": "95,2"}).status_code, 400)
             self.assertEqual(self.client.post("/api/search", json={"location": "0,0", "radius_km": 101}).status_code, 422)
 
     def test_partial_overpass_responses_are_not_success(self):
@@ -152,6 +153,47 @@ class SearchTests(unittest.TestCase):
             self.assertEqual(response.status_code, 502)
             self.assertEqual(response.json()["detail"], "Download unavailable")
             overpass.assert_not_called()
+
+    def test_rejects_bad_coordinates_before_queueing_or_geocoding(self):
+        with patch.object(app.JOB_POOL, "submit") as enqueue, patch.object(httpx.Client, "get") as geocode:
+            for location, message in (("95, 181", "latitude from"), ("45.4642, abc", "two numbers")):
+                with self.subTest(location=location):
+                    search = self.client.post("/api/search", json={"location": location})
+                    lookup = self.client.request("GET", "/api/locations", params={"location": location})
+                    for response in (search, lookup):
+                        self.assertEqual(response.status_code, 400)
+                        self.assertIn(message, response.json()["detail"])
+            enqueue.assert_not_called()
+            geocode.assert_not_called()
+
+    def test_cancel_running_index_removes_temporary_database(self):
+        ready = threading.Event()
+        resume = threading.Event()
+        root = app.CACHE_DIR / "pbf"
+        root.mkdir()
+        extract = root / "demo.osm.pbf"
+        extract.write_bytes(b"complete download")
+        region = Region("demo", "Demo", None, "https://example.com/demo", box(-1, -1, 1, 1))
+
+        def features(pbf, progress):
+            yield "n", 1, 0, 0, "{}"
+            ready.set()
+            resume.wait(timeout=3)
+            progress(None)
+
+        with patch.object(app, "load_catalog", return_value=[]), patch.object(app, "select_regions", return_value=[region]), \
+             patch("geofabrik.read_features", side_effect=features):
+            url = self.start_job(location="0,0")
+            try:
+                self.assertTrue(ready.wait(timeout=3))
+                self.assertTrue(list(root.glob("*.tmp")))
+                self.assertEqual(self.client.delete(url).json()["stage"], "cancelling")
+            finally:
+                resume.set()
+            self.assertEqual(self.wait_for_job(url).json(), {"stage": "cancelled", "message": "Search cancelled."})
+        self.assertEqual(extract.read_bytes(), b"complete download")
+        self.assertFalse(list(root.glob("*.tmp*")))
+        self.assertFalse(list(root.glob("*.sqlite3")))
 
     def test_keeps_same_name_sites_at_different_street_addresses(self):
         elements = [

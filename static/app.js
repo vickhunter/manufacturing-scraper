@@ -3,6 +3,7 @@
 const $ = (id) => document.getElementById(id);
 const filter = $("filter"), category = $("category"), scope = $("include-other"), statusLine = $("status");
 const progress = $("search-progress"), matches = $("matches"), picker = $("place-picker");
+const cancelButton = $("cancel-search");
 const headers = [...document.querySelectorAll("th[data-key]")];
 const nf = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 });
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
@@ -10,7 +11,7 @@ const contact = ["website", "phone", "email"];
 const searchable = ["name", "category", "address", ...contact];
 const pageSize = 25;
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-let result, jobUrl, locationWithMatches, selected;
+let result, jobUrl, activeJobUrl, locationWithMatches, selected;
 let shown = [], page = 0, sort = "distance_km", ascending = true, busy = false;
 let map, markers, icon, circle, origin;
 const markerBySite = new Map();
@@ -205,7 +206,7 @@ function setBusy(active) {
   busy = active;
   for (const id of ["submit", "location", "radius", "matches", "use-match"]) $(id).disabled = active;
   $("submit").textContent = active ? "Searching…" : "Search area";
-  progress.hidden = !active;
+  $("search-progress-controls").hidden = !active;
   progress.removeAttribute("value");
 }
 
@@ -232,7 +233,8 @@ async function pollJob(url) {
       continue;
     }
     failures = 0;
-    if (state.stage === "done") return state.result;
+    if (state.stage === "done" || state.stage === "cancelled") return state;
+    if (state.stage === "cancelling") cancelButton.disabled = true;
     statusLine.textContent = state.message;
     const size = /^Downloading .+: ([\d,]+) MB \/ ([\d,]+) MB$/.exec(state.message);
     if (size) {
@@ -275,7 +277,15 @@ async function submitSearch() {
         candidate: locationWithMatches === location ? Number(matches.value) : 0 }),
     }));
     const url = "/api/search/" + job.job_id;
-    result = await pollJob(url);
+    activeJobUrl = url;
+    cancelButton.hidden = false;
+    cancelButton.disabled = false;
+    const state = await pollJob(url);
+    if (state.stage === "cancelled") {
+      statusLine.textContent = state.message;
+      return;
+    }
+    result = state.result;
     jobUrl = url;
     selected = null;
     for (const row of result.results) row.searchText = searchable.map((key) => row[key].toLocaleLowerCase()).join("\n");
@@ -290,8 +300,24 @@ async function submitSearch() {
   } catch (error) {
     reportError(error);
   } finally {
+    activeJobUrl = null;
+    cancelButton.hidden = true;
     setBusy(false);
     if (showPicker) matches.focus();
+  }
+}
+
+async function cancelSearch() {
+  if (!activeJobUrl || cancelButton.disabled) return;
+  const url = activeJobUrl;
+  cancelButton.disabled = true;
+  try {
+    await readResponse(await fetch(url, { method: "DELETE", signal: AbortSignal.timeout(15000) }));
+  } catch {
+    if (url === activeJobUrl) {
+      cancelButton.disabled = false;
+      statusLine.textContent = "Could not request cancellation. Try Cancel again.";
+    }
   }
 }
 
@@ -320,6 +346,7 @@ $("search").addEventListener("submit", (event) => {
   submitSearch();
 });
 $("use-match").addEventListener("click", () => $("search").requestSubmit());
+cancelButton.addEventListener("click", cancelSearch);
 $("location").addEventListener("input", () => { picker.hidden = true; locationWithMatches = null; });
 for (const format of ["csv", "json"]) $(format).addEventListener("click", () => download(format));
 scope.addEventListener("change", () => {

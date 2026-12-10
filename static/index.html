@@ -37,7 +37,10 @@
         <button id="use-match" type="button">Search this match</button>
       </div>
       <p id="status" role="status">Search by place name, address or latitude, longitude. A new region may take several minutes to prepare.</p>
-      <progress id="search-progress" aria-label="Search progress" hidden></progress>
+      <div class="search-progress" id="search-progress-controls" hidden>
+        <progress id="search-progress" aria-label="Search progress"></progress>
+        <button id="cancel-search" type="button" hidden>Cancel</button>
+      </div>
     </section>
     <section class="panel map-panel" aria-labelledby="map-title">
       <div class="panel-head"><h2 id="map-title">Search map</h2><span id="map-label">No area selected</span></div>

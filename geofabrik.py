@@ -29,7 +29,7 @@ INDEX_VERSION = 1
 GIB = 1024 ** 3
 DISK_RESERVE_BYTES = GIB
 REGION_NAMES = {"n": "node", "w": "way", "r": "relation"}
-Progress = Callable[[str], None]
+Progress = Callable[[str | None], None]
 
 
 class ExtractError(Exception):
@@ -211,7 +211,9 @@ def relation_geometry(ref, members, ways, points, memo, visiting):
 def read_features(pbf, progress):
     relation_tags = {}
     all_members = {}
-    for relation in osmium.FileProcessor(pbf, osmium.osm.RELATION):
+    for count, relation in enumerate(osmium.FileProcessor(pbf, osmium.osm.RELATION)):
+        if count % 4096 == 0:
+            progress(None)
         all_members[relation.id] = [(member.type, member.ref, member.role) for member in relation.members]
         if is_manufacturing(relation.tags):
             relation_tags[relation.id] = tags_json(relation.tags)
@@ -221,6 +223,7 @@ def read_features(pbf, progress):
     members = {}
     queue = list(relation_tags)
     while queue:
+        progress(None)
         ref = queue.pop()
         if ref in members:
             continue
@@ -237,7 +240,9 @@ def read_features(pbf, progress):
     progress("Indexing manufacturing ways and their coordinates")
     way_tags = {}
     way_refs = {}
-    for way in osmium.FileProcessor(pbf, osmium.osm.WAY):
+    for count, way in enumerate(osmium.FileProcessor(pbf, osmium.osm.WAY)):
+        if count % 4096 == 0:
+            progress(None)
         selected = is_manufacturing(way.tags)
         if selected:
             way_tags[way.id] = tags_json(way.tags)
@@ -248,14 +253,20 @@ def read_features(pbf, progress):
 
     progress("Indexing manufacturing nodes")
     points = {}
-    for node in osmium.FileProcessor(pbf, osmium.osm.NODE):
+    for count, node in enumerate(osmium.FileProcessor(pbf, osmium.osm.NODE)):
+        if count % 4096 == 0:
+            progress(None)
         if node.id in needed_nodes:
             points[node.id] = (node.location.lon, node.location.lat)
         if is_manufacturing(node.tags):
             yield "n", node.id, node.location.lat, node.location.lon, tags_json(node.tags)
 
     progress("Computing way and relation centroids")
-    geometries = {ref: way_geometry(refs, points) for ref, refs in way_refs.items()}
+    geometries = {}
+    for count, (ref, refs) in enumerate(way_refs.items()):
+        if count % 4096 == 0:
+            progress(None)
+        geometries[ref] = way_geometry(refs, points)
     memo = {}
     iterable = (
         ("w", way_tags, geometries.get),
@@ -263,6 +274,7 @@ def read_features(pbf, progress):
     )
     for kind, tagged, geometry_for in iterable:
         for ref, tags in tagged.items():
+            progress(None)
             geometry = geometry_for(ref)
             if geometry is not None and not geometry.is_empty:
                 center = geometry.centroid
@@ -308,14 +320,24 @@ def check_download_space(directory, size, region, replacing):
         )
 
 
+def lock_with_progress(lock, progress, message):
+    waiting = False
+    while True:
+        progress(None)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            if not waiting:
+                progress(message)
+                waiting = True
+            time.sleep(.25)
+
+
 def download(region, path, progress, *, directory):
     temporary = path.with_suffix(".part")
     with (directory / "downloads.lock").open("a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            progress(f"Waiting to check download space for {region.name}")
-            fcntl.flock(lock, fcntl.LOCK_EX)
+        lock_with_progress(lock, progress, f"Waiting to check download space for {region.name}")
         temporary.unlink(missing_ok=True)
         download_checked(region, path, temporary, directory, progress)
 
@@ -331,6 +353,7 @@ def download_checked(region, path, temporary, directory, progress):
                 raise ExtractError(f"Could not verify the download size for {region.name}. Try again later.")
             total = int(length)
             check_download_space(directory, total, region, replacing=path)
+            progress(None)
             with client.stream("GET", str(head.url)) as response:
                 response.raise_for_status()
                 if response.status_code != 200 or response.headers.get("Content-Encoding", "identity") != "identity":
@@ -339,6 +362,7 @@ def download_checked(region, path, temporary, directory, progress):
                 reported = 0
                 with temporary.open("wb") as output:
                     for chunk in response.iter_bytes(chunk_size=1024 * 1024):
+                        progress(None)
                         downloaded += len(chunk)
                         if downloaded > total:
                             raise ExtractError(f"The download size changed for {region.name}. Try again later.")
@@ -348,6 +372,7 @@ def download_checked(region, path, temporary, directory, progress):
                             reported = time.monotonic()
                 if downloaded != total:
                     raise ExtractError(f"The download size changed for {region.name}. Try again later.")
+        progress(None)
         os.replace(temporary, path)
     except httpx.HTTPError as error:
         raise ExtractError(f"Could not download the {region.name} extract from Geofabrik. Try again later.") from error
@@ -361,11 +386,7 @@ def prepare_index(directory: Path, region: Region, progress: Progress):
         return index
     index.parent.mkdir(parents=True, exist_ok=True)
     with (directory / f"{region.slug}.lock").open("a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            progress(f"Waiting for the shared {region.name} extract")
-            fcntl.flock(lock, fcntl.LOCK_EX)
+        lock_with_progress(lock, progress, f"Waiting for the shared {region.name} extract")
         if index_current(index):
             return index
         pbf = directory / f"{region.slug}.osm.pbf"
@@ -384,6 +405,7 @@ def prepare_index(directory: Path, region: Region, progress: Progress):
                 )
                 conn.execute("INSERT INTO metadata VALUES (?)", (pbf.stat().st_mtime,))
                 conn.executemany("INSERT INTO features VALUES (?, ?, ?, ?, ?)", read_features(pbf, progress))
+            progress(None)
             os.replace(temporary, index)
         finally:
             temporary.unlink(missing_ok=True)

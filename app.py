@@ -10,7 +10,7 @@ import threading
 import time
 import uuid
 import unicodedata
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -35,7 +35,9 @@ USER_AGENT = os.environ.get(
 NOMINATIM_URL = os.environ.get("NOMINATIM_URL", "https://nominatim.openstreetmap.org/search")
 OVERPASS_ENDPOINTS = tuple(os.environ.get("OVERPASS_ENDPOINTS", "").split())
 CSV_FIELDS = ("name", "category", "address", "website", "phone", "email", "distance_km", "lat", "lon", "osm_url")
-COORDINATES = re.compile(r"\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+))\s*,\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+))\s*")
+NUMBER = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)"
+COORDINATES = re.compile(rf"\s*({NUMBER})\s*,\s*({NUMBER})\s*")
+COORDINATE_PREFIX = re.compile(rf"\s*{NUMBER}(?:\s*,|\s+{NUMBER}\s*$)")
 GEOCODE_LOCK = threading.Lock()
 next_geocode = 0.0
 JOB_LOCK = threading.Lock()
@@ -68,14 +70,23 @@ def cache_put(key, value, ttl):
         connection.execute("REPLACE INTO cache VALUES (?, ?, ?)", (key, now + ttl, json.dumps(value)))
 
 
+def parse_coordinates(location):
+    match = COORDINATES.fullmatch(location)
+    if not match:
+        if COORDINATE_PREFIX.match(location):
+            raise HTTPException(400, "Invalid coordinates. Enter latitude and longitude as two numbers separated by a comma.")
+        return None
+    lat, lon = map(float, match.groups())
+    if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+        raise HTTPException(400, "Invalid coordinates. Use latitude from −90 to 90 and longitude from −180 to 180.")
+    return {"lat": lat, "lon": lon, "label": f"{lat:g}, {lon:g}"}
+
+
 def find_locations(client, location):
     global next_geocode
-    match = COORDINATES.fullmatch(location)
-    if match:
-        lat, lon = map(float, match.groups())
-        if not (-90 <= lat <= 90 and -180 <= lon <= 180):
-            raise HTTPException(422, "Use latitude from −90 to 90 and longitude from −180 to 180.")
-        return [{"lat": lat, "lon": lon, "label": f"{lat:g}, {lon:g}"}]
+    coordinates = parse_coordinates(location)
+    if coordinates is not None:
+        return [coordinates]
 
     key = "places:v2:" + location.casefold()
     places = cache_get(key)
@@ -232,6 +243,10 @@ def search_area(location, radius_km, candidate, progress):
     return {"center": center, "radius_km": radius_km, "results": rows, "source": source}
 
 
+class SearchCancelled(Exception):
+    pass
+
+
 @dataclass
 class SearchJob:
     location: str
@@ -242,10 +257,17 @@ class SearchJob:
     updated_at: float = field(default_factory=time.monotonic)
     result: dict | None = None
     error_code: int | None = None
+    cancel_requested: threading.Event = field(default_factory=threading.Event)
+    future: Future | None = None
 
     def report(self, message):
+        if self.cancel_requested.is_set():
+            raise SearchCancelled
+        if message is None:
+            return
         with JOB_LOCK:
-            self.message = message
+            if not self.cancel_requested.is_set():
+                self.message = message
 
 
 class SearchInput(BaseModel):
@@ -260,22 +282,30 @@ class ExportInput(BaseModel):
 
 def run_search(job):
     with JOB_LOCK:
-        job.stage = "running"
+        if not job.cancel_requested.is_set():
+            job.stage = "running"
     result = None
     error_code = None
     message = "Done"
     try:
+        job.report(None)
         result = search_area(job.location, job.radius_km, job.candidate, job.report)
+    except SearchCancelled:
+        pass
     except HTTPException as error:
         error_code, message = error.status_code, error.detail
     except Exception:
         logger.exception("Manufacturing search failed")
         error_code, message = 500, "The extract could not be indexed. Try again later."
     with JOB_LOCK:
-        job.result = result
-        job.error_code = error_code
-        job.message = message
-        job.stage = "error" if error_code else "done"
+        if job.cancel_requested.is_set():
+            job.message = "Search cancelled."
+            job.stage = "cancelled"
+        else:
+            job.result = result
+            job.error_code = error_code
+            job.message = message
+            job.stage = "error" if error_code else "done"
         job.updated_at = time.monotonic()
 
 
@@ -303,20 +333,40 @@ def start_search(request: SearchInput):
     location = request.location.strip()
     if not location:
         raise HTTPException(422, "Enter a place, address or lat, lon coordinates.")
+    parse_coordinates(location)
     with JOB_LOCK:
         now = time.monotonic()
+        active = {"queued", "running", "cancelling"}
         for key, job in list(JOBS.items()):
-            if job.stage in {"done", "error"} and now - job.updated_at > CACHE_SECONDS:
+            if job.stage not in active and now - job.updated_at > CACHE_SECONDS:
                 del JOBS[key]
-        if sum(job.stage in {"queued", "running"} for job in JOBS.values()) >= 12:
+        if sum(job.stage in active for job in JOBS.values()) >= 12:
             raise HTTPException(503, "All search slots are busy. Try again shortly.")
         if len(JOBS) >= 80:
-            oldest = min((key for key in JOBS if JOBS[key].stage in {"done", "error"}), key=lambda key: JOBS[key].updated_at)
+            oldest = min((key for key in JOBS if JOBS[key].stage not in active), key=lambda key: JOBS[key].updated_at)
             del JOBS[oldest]
         job_id = uuid.uuid4().hex
         job = JOBS[job_id] = SearchJob(location, request.radius_km, request.candidate)
-        JOB_POOL.submit(run_search, job)
+        job.future = JOB_POOL.submit(run_search, job)
     return {"job_id": job_id}
+
+
+@app.delete("/api/search/{job_id}")
+def cancel_search(job_id: str):
+    with JOB_LOCK:
+        job = JOBS.get(job_id)
+        if not job:
+            raise HTTPException(404, "Search expired. Run the search again.")
+        if job.stage in {"queued", "running"}:
+            job.cancel_requested.set()
+            if job.stage == "queued" and job.future.cancel():
+                job.stage = "cancelled"
+                job.message = "Search cancelled."
+            else:
+                job.stage = "cancelling"
+                job.message = "Cancelling search…"
+            job.updated_at = time.monotonic()
+        return {"stage": job.stage, "message": job.message}
 
 
 @app.get("/api/search/{job_id}", response_model=None)
