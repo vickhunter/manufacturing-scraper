@@ -6,8 +6,11 @@
   <title>Manufacturing Radius</title>
   <link rel="icon" href="/static/icon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+  <link rel="stylesheet" href="https://unpkg.com/leaflet.markercluster@1.5.3/dist/MarkerCluster.css" integrity="sha256-YU3qCpj/P06tdPBJGPax0bm6Q1wltfwjsho5TR4+TYc=" crossorigin="anonymous">
+  <link rel="stylesheet" href="https://unpkg.com/leaflet.markercluster@1.5.3/dist/MarkerCluster.Default.css" integrity="sha256-YSWCMtmNZNwqex4CEw1nQhvFub2lmU7vcCKP+XVwwXA=" crossorigin="anonymous">
   <link rel="stylesheet" href="/static/styles.css">
   <script defer src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin="anonymous"></script>
+  <script defer src="https://unpkg.com/leaflet.markercluster@1.5.3/dist/leaflet.markercluster.js" integrity="sha256-Hk4dIpcqOSb0hZjgyvFOP+cEmDXUKKNE/tT542ZbNQg=" crossorigin="anonymous"></script>
   <script defer src="/static/app.js"></script>
 </head>
 <body>
@@ -29,7 +32,15 @@
         <label>Radius <span class="unit">km</span><input id="radius" name="radius_km" type="number" min="1" max="100" step="any" value="40" required></label>
         <button id="submit" class="primary" type="submit">Search area</button>
       </form>
+      <div id="place-picker" class="place-picker" hidden>
+        <label>Choose a location match<select id="matches"></select></label>
+        <button id="use-match" type="button">Search this match</button>
+      </div>
       <p id="status" role="status">Search by place name, address or latitude, longitude. A new region may take several minutes to prepare.</p>
+      <div class="search-progress" id="search-progress-controls" hidden>
+        <progress id="search-progress" aria-label="Search progress"></progress>
+        <button id="cancel-search" type="button" hidden>Cancel</button>
+      </div>
     </section>
     <section class="panel map-panel" aria-labelledby="map-title">
       <div class="panel-head"><h2 id="map-title">Search map</h2><span id="map-label">No area selected</span></div>
@@ -40,23 +51,34 @@
         <h2 id="results-title">Results <span id="count" class="counter">0</span></h2>
         <div class="actions">
           <input id="filter" type="search" placeholder="Filter results…" aria-label="Filter results" disabled>
-          <a id="csv" class="button" hidden>Export CSV</a>
-          <a id="json" class="button" hidden download="manufacturing-results.json">JSON</a>
+          <select id="category" aria-label="Filter by category" disabled><option value="">All categories</option></select>
+          <button id="csv" type="button" hidden>Export CSV</button>
+          <button id="json" type="button" hidden>Export JSON</button>
         </div>
       </div>
-      <div class="table-wrap" id="table-wrap" hidden>
+      <div id="scope" class="scope">
+        <label><input type="checkbox" id="include-other"> Include craft workshops and industrial zones</label>
+        <span id="scope-detail">Manufacturing plants only by default.</span>
+      </div>
+      <div class="table-wrap" id="table-wrap" role="region" aria-label="Scrollable results table" tabindex="0" hidden>
         <table>
           <thead><tr>
             <th scope="col" data-key="name"><button type="button">Company</button></th>
             <th scope="col" data-key="category"><button type="button">Category</button></th>
             <th scope="col" data-key="address"><button type="button">Address</button></th>
-            <th scope="col">Website</th><th scope="col">Phone</th><th scope="col">Email</th>
+            <th scope="col" data-key="website"><button type="button">Website</button></th>
+            <th scope="col" data-key="phone"><button type="button">Phone</button></th>
+            <th scope="col" data-key="email"><button type="button">Email</button></th>
             <th scope="col" data-key="distance_km"><button type="button">Distance</button></th>
           </tr></thead>
           <tbody id="rows"></tbody>
         </table>
       </div>
       <p class="empty" id="empty">Search an area to see results here.</p>
+      <div class="pagination" id="pagination" hidden>
+        <span id="page-status" aria-live="polite"></span>
+        <div><button id="previous" type="button">Previous</button><button id="next" type="button">Next</button></div>
+      </div>
     </section>
   </main>
   <footer class="frame">

@@ -99,10 +99,38 @@ class RegionIndexTests(unittest.TestCase):
             self.assertAlmostEqual(rows["relation"]["lon"], .005)
             self.assertEqual(rows["node"]["tags"]["contact:phone"], "+123")
             self.assertEqual(rows["relation"]["tags"]["email"], "info@example.com")
-            self.assertTrue(any("centroids" in message for message in progress))
+            self.assertTrue(any(message and "centroids" in message for message in progress))
 
 
 class DownloadBudgetTests(unittest.TestCase):
+    def test_cancel_download_removes_partial_but_preserves_previous_extract(self):
+        class Cancelled(Exception):
+            pass
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            region, = select_regions([feature("demo", box(-1, -1, 1, 1))], 0, 0, 40)
+            target = root / "demo.osm.pbf"
+            target.write_bytes(b"previous")
+
+            def upstream(request):
+                if request.method == "HEAD":
+                    return httpx.Response(200, headers={"Content-Length": "3"})
+                return httpx.Response(200, content=b"new")
+
+            def progress(message):
+                if message and message.startswith("Downloading"):
+                    self.assertTrue(target.with_suffix(".part").exists())
+                    raise Cancelled()
+
+            client = httpx.Client(transport=httpx.MockTransport(upstream))
+            with patch("geofabrik.httpx.Client", return_value=client), patch.dict("os.environ", {"CACHE_MAX_GB": "1"}), \
+                 patch("geofabrik.shutil.disk_usage", return_value=SimpleNamespace(free=2 * GIB)):
+                with self.assertRaises(Cancelled):
+                    download(region, target, progress, directory=root)
+            self.assertEqual(target.read_bytes(), b"previous")
+            self.assertFalse(target.with_suffix(".part").exists())
+
     def test_refresh_budgets_net_growth_but_requires_space_for_staging(self):
         cases = (
             (20, 2 * GIB, None),
