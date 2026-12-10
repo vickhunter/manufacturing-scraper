@@ -29,7 +29,7 @@
         <label>Radius <span class="unit">km</span><input id="radius" name="radius_km" type="number" min="1" max="100" step="any" value="40" required></label>
         <button id="submit" class="primary" type="submit">Search area</button>
       </form>
-      <p id="status" role="status">Search by place name, address or latitude, longitude.</p>
+      <p id="status" role="status">Search by place name, address or latitude, longitude. A new region may take several minutes to prepare.</p>
     </section>
     <section class="panel map-panel" aria-labelledby="map-title">
       <div class="panel-head"><h2 id="map-title">Search map</h2><span id="map-label">No area selected</span></div>
@@ -60,7 +60,7 @@
     </section>
   </main>
   <footer class="frame">
-    <p>Data © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a>. Coverage and contact details depend on what contributors have mapped.</p>
+    <p>Data © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a>. Extracts by <a href="https://download.geofabrik.de/">Geofabrik</a>. <span id="source"></span></p>
     <a href="https://app.devin.ai/sessions/a4c06b0841694ca8ab69be01002b99c1">Request changes</a>
   </footer>
 </body>

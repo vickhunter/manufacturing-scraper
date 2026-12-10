@@ -10,6 +10,7 @@ const json = byId("json");
 const headers = [...document.querySelectorAll("th[data-key]")];
 const number = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 });
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 let result = null;
 let downloadUrl = null;
 let sortKey = "distance_km";
@@ -103,8 +104,9 @@ function renderResults() {
 }
 
 function renderArea() {
-  const { center, radius_km: radius } = result;
+  const { center, radius_km: radius, source } = result;
   byId("map-label").textContent = `${center.label} · ${number.format(radius)} km radius`;
+  byId("source").textContent = source;
   if (!map) return;
   circle?.remove();
   origin?.remove();
@@ -119,6 +121,12 @@ function renderArea() {
   map.fitBounds(circle.getBounds(), { padding: [16, 16], maxZoom: 15 });
 }
 
+async function readResponse(response) {
+  const data = await response.json();
+  if (!response.ok) throw new Error(typeof data.detail === "string" ? data.detail : "Check your location and radius and try again.");
+  return data;
+}
+
 form.addEventListener("submit", async (event) => {
   event.preventDefault();
   const location = byId("location").value.trim();
@@ -127,23 +135,31 @@ form.addEventListener("submit", async (event) => {
     statusLine.dataset.error = "true";
     return;
   }
-  const params = new URLSearchParams({ location, radius_km: byId("radius").value });
   submit.disabled = true;
   submit.textContent = "Searching…";
   statusLine.dataset.error = "false";
-  statusLine.textContent = "Searching OpenStreetMap. Large areas may take a minute…";
+  statusLine.textContent = "Starting search. A new region may take several minutes to download and index.";
   try {
-    const response = await fetch(`/api/search?${params}`);
-    const data = await response.json();
-    if (!response.ok) throw new Error(typeof data.detail === "string" ? data.detail : "Check your location and radius and try again.");
+    const job = await readResponse(await fetch("/api/search", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ location, radius_km: byId("radius").valueAsNumber }),
+    }));
+    const jobUrl = `/api/search/${job.job_id}`;
+    let status = await readResponse(await fetch(jobUrl, { cache: "no-store" }));
+    while (status.stage !== "done") {
+      statusLine.textContent = `${status.message}…`;
+      await pause(1000);
+      status = await readResponse(await fetch(jobUrl, { cache: "no-store" }));
+    }
+    const data = status.result;
     result = data;
     filter.value = "";
     filter.disabled = false;
     if (downloadUrl) URL.revokeObjectURL(downloadUrl);
     downloadUrl = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: "application/json" }));
     json.href = downloadUrl;
-    params.set("format", "csv");
-    csv.href = `/api/search?${params}`;
+    csv.href = `${jobUrl}?format=csv`;
     json.hidden = csv.hidden = false;
     renderArea();
     renderResults();
