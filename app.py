@@ -9,6 +9,7 @@ import sqlite3
 import threading
 import time
 import uuid
+import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import dataclass, field
@@ -21,7 +22,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from geofabrik import EARTH_RADIUS_KM, ExtractError, load_catalog, prepare_index, query_indexes, select_regions
-from manufacturing import CRAFTS, OFFICE_PATTERN
+from manufacturing import CRAFTS, OFFICE_PATTERN, SITE_LABELS, site_kind
 
 
 ROOT = Path(__file__).resolve().parent
@@ -67,47 +68,46 @@ def cache_put(key, value, ttl):
         connection.execute("REPLACE INTO cache VALUES (?, ?, ?)", (key, now + ttl, json.dumps(value)))
 
 
-def find_location(client, location):
+def find_locations(client, location):
     global next_geocode
     match = COORDINATES.fullmatch(location)
     if match:
         lat, lon = map(float, match.groups())
         if not (-90 <= lat <= 90 and -180 <= lon <= 180):
             raise HTTPException(422, "Use latitude from −90 to 90 and longitude from −180 to 180.")
-        return {"lat": lat, "lon": lon, "label": f"{lat:g}, {lon:g}"}
+        return [{"lat": lat, "lon": lon, "label": f"{lat:g}, {lon:g}"}]
 
-    key = "place:" + location.casefold()
-    place = cache_get(key)
-    if place is None:
+    key = "places:v2:" + location.casefold()
+    places = cache_get(key)
+    if places is None:
         if not GEOCODE_LOCK.acquire(timeout=3):
             raise HTTPException(503, "The location lookup is busy. Try again shortly or enter coordinates.")
         try:
-            place = cache_get(key)
-            if place is None:
+            places = cache_get(key)
+            if places is None:
                 time.sleep(max(0, next_geocode - time.monotonic()))
                 next_geocode = time.monotonic() + 1
                 try:
                     response = client.get(
                         NOMINATIM_URL,
-                        params={"q": location, "format": "jsonv2", "limit": 1},
+                        params={"q": location, "format": "jsonv2", "limit": 5},
                         timeout=10,
                     )
                     response.raise_for_status()
                     matches = response.json()
-                    if matches:
-                        first = matches[0]
-                        place = {"lat": float(first["lat"]), "lon": float(first["lon"]), "label": first["display_name"]}
-                    else:
-                        place = {}
+                    places = [
+                        {"lat": float(match["lat"]), "lon": float(match["lon"]), "label": match["display_name"]}
+                        for match in matches
+                    ]
                 except (httpx.HTTPError, ValueError, KeyError, TypeError) as error:
                     raise HTTPException(502, "Location lookup is unavailable. Try again or enter lat, lon coordinates.") from error
-                cache_put(key, place, 86400 if place else 3600)
+                cache_put(key, places, 86400 if places else 3600)
         finally:
             GEOCODE_LOCK.release()
 
-    if not place:
+    if not places:
         raise HTTPException(404, "Location not found. Try a fuller address or enter lat, lon coordinates.")
-    return place
+    return places
 
 
 def overpass_query(lat, lon, radius_km):
@@ -135,7 +135,32 @@ def haversine(lat, lon, other_lat, other_lon):
 def tagged_address(tags):
     street = " ".join(filter(None, [tags.get("addr:housenumber"), tags.get("addr:street") or tags.get("addr:place")]))
     locality = " ".join(filter(None, [tags.get("addr:postcode"), tags.get("addr:city")]))
-    return tags.get("addr:full") or ", ".join(filter(None, [street, locality, tags.get("addr:country")]))
+    return (tags.get("addr:full") or ", ".join(filter(None, [street, locality, tags.get("addr:country")]))).strip()
+
+
+def normalized_name(value):
+    return " ".join(re.findall(r"\w+", unicodedata.normalize("NFKC", value).casefold()))
+
+
+def merge_sites(rows):
+    by_name = {}
+    unique = []
+    order = {"factory": 0, "craft": 1, "industrial_zone": 2}
+    for row in sorted(rows, key=lambda item: (order[item["kind"]], item["distance_km"])):
+        sites = by_name.setdefault(normalized_name(row["name"]), [])
+        address = normalized_name(row["address"])
+        site = next((other for other in sites if
+                     (not address or not other["address"] or address == normalized_name(other["address"]))
+                     and haversine(row["lat"], row["lon"], other["lat"], other["lon"]) <= .3), None)
+        if site is None:
+            sites.append(row)
+            unique.append(row)
+            continue
+        for field in ("address", "phone", "website", "email"):
+            site[field] = site[field] or row[field]
+        if row["kind"] == site["kind"] and site["category"] == SITE_LABELS[site["kind"]]:
+            site["category"] = row["category"]
+    return sorted(unique, key=lambda row: row["distance_km"])
 
 
 def result_rows(elements, lat, lon, radius_km):
@@ -143,8 +168,9 @@ def result_rows(elements, lat, lon, radius_km):
     for element in elements:
         tags = element.get("tags", {})
         name = tags.get("name", "").strip()
+        kind = site_kind(tags)
         center = element.get("center", element)
-        if not name or "lat" not in center or "lon" not in center:
+        if not name or not kind or "lat" not in center or "lon" not in center:
             continue
         distance = haversine(lat, lon, center["lat"], center["lon"])
         if distance > radius_km:
@@ -153,30 +179,15 @@ def result_rows(elements, lat, lon, radius_km):
             tags[key].replace("_", " ") for key in ("product", "industrial", "craft", "industry")
             if tags.get(key) and tags[key] not in {"yes", "no"}
         )
-        kind = (
-            "Manufacturing works" if tags.get("man_made") == "works" else
-            "Industrial area" if tags.get("landuse") == "industrial" else
-            "Industrial site"
-        )
         rows.append({
-            "name": name, "category": " · ".join(categories) or kind, "address": tagged_address(tags),
-            **{field: tags.get("contact:" + field) or tags.get(field) or "" for field in ("phone", "website", "email")},
+            "name": name, "kind": kind, "category": " · ".join(categories) or SITE_LABELS[kind], "address": tagged_address(tags),
+            **{field: tags.get("contact:" + field, "").strip() or tags.get(field, "").strip()
+               for field in ("phone", "website", "email")},
             "lat": center["lat"], "lon": center["lon"], "distance_km": round(distance, 3),
             "osm_url": f"https://www.openstreetmap.org/{element['type']}/{element['id']}",
         })
 
-    unique = {}
-    for row in sorted(rows, key=lambda item: item["distance_km"]):
-        key = (
-            " ".join(row["name"].casefold().split()), round(row["lat"], 3), round(row["lon"], 3),
-            " ".join(row["address"].casefold().split()),
-        )
-        existing = unique.setdefault(key, row)
-        for field in ("address", "phone", "website", "email"):
-            existing[field] = existing[field] or row[field]
-        if existing["category"] in {"Industrial site", "Industrial area", "Manufacturing works"}:
-            existing["category"] = row["category"]
-    return list(unique.values())
+    return merge_sites(rows)
 
 
 def fetch_manufacturers(client, lat, lon, radius_km):
@@ -194,12 +205,15 @@ def fetch_manufacturers(client, lat, lon, radius_km):
     raise HTTPException(502, "OpenStreetMap search did not complete. Try a smaller radius or try again in a moment.")
 
 
-def search_area(location, radius_km, progress):
+def search_area(location, radius_km, candidate, progress):
     if not location.strip():
         raise HTTPException(422, "Enter a place, address or lat, lon coordinates.")
     with httpx.Client(headers={"User-Agent": USER_AGENT, "Accept": "application/json"}, follow_redirects=True) as client:
         progress("Resolving the search location")
-        center = find_location(client, location.strip())
+        places = find_locations(client, location.strip())
+        if candidate >= len(places):
+            raise HTTPException(422, "This location match is no longer available. Search for the location again.")
+        center = places[candidate]
         lat, lon = center["lat"], center["lon"]
         directory = CACHE_DIR / "pbf"
         try:
@@ -222,6 +236,7 @@ def search_area(location, radius_km, progress):
 class SearchJob:
     location: str
     radius_km: float
+    candidate: int
     stage: str = "queued"
     message: str = "Waiting to start"
     updated_at: float = field(default_factory=time.monotonic)
@@ -236,6 +251,11 @@ class SearchJob:
 class SearchInput(BaseModel):
     location: str = Field(min_length=1, max_length=200)
     radius_km: float = Field(default=40, ge=1, le=100)
+    candidate: int = Field(default=0, ge=0, le=4)
+
+
+class ExportInput(BaseModel):
+    sites: list[str]
 
 
 def run_search(job):
@@ -245,7 +265,7 @@ def run_search(job):
     error_code = None
     message = "Done"
     try:
-        result = search_area(job.location, job.radius_km, job.report)
+        result = search_area(job.location, job.radius_km, job.candidate, job.report)
     except HTTPException as error:
         error_code, message = error.status_code, error.detail
     except Exception:
@@ -259,7 +279,9 @@ def run_search(job):
         job.updated_at = time.monotonic()
 
 
-def safe_cell(value):
+def safe_cell(field, value):
+    if field == "phone" and re.fullmatch(r"\+[1-9][0-9 ()\-.]*[0-9]", value) and 3 <= sum(c.isdigit() for c in value) <= 15:
+        return value
     if isinstance(value, str) and value.lstrip().startswith(("=", "+", "-", "@")):
         return "'" + value
     return value
@@ -268,6 +290,12 @@ def safe_cell(value):
 @app.get("/", include_in_schema=False)
 def homepage():
     return FileResponse(ROOT / "static" / "index.html")
+
+
+@app.get("/api/locations")
+def locations(location: str = Query(min_length=1, max_length=200)):
+    with httpx.Client(headers={"User-Agent": USER_AGENT, "Accept": "application/json"}, follow_redirects=True) as client:
+        return {"candidates": find_locations(client, location.strip())}
 
 
 @app.post("/api/search", status_code=202)
@@ -286,7 +314,7 @@ def start_search(request: SearchInput):
             oldest = min((key for key in JOBS if JOBS[key].stage in {"done", "error"}), key=lambda key: JOBS[key].updated_at)
             del JOBS[oldest]
         job_id = uuid.uuid4().hex
-        job = JOBS[job_id] = SearchJob(location, request.radius_km)
+        job = JOBS[job_id] = SearchJob(location, request.radius_km, request.candidate)
         JOB_POOL.submit(run_search, job)
     return {"job_id": job_id}
 
@@ -307,10 +335,30 @@ def search_status(job_id: str, format: str = Query(default="json", pattern="^(js
         result = job.result
     if format == "json":
         return {**status, "result": result}
+    return csv_response(result["results"])
+
+
+@app.post("/api/search/{job_id}/export", response_model=None)
+def export_search(job_id: str, request: ExportInput, format: str = Query(pattern="^(json|csv)$")):
+    with JOB_LOCK:
+        job = JOBS.get(job_id)
+        if job is None:
+            raise HTTPException(404, "Search expired. Run the search again.")
+        if job.stage != "done":
+            raise HTTPException(409, "Search has not completed.")
+        result = job.result
+    lookup = {row["osm_url"]: row for row in result["results"]}
+    rows = [lookup[key] for key in dict.fromkeys(request.sites) if key in lookup]
+    if format == "json":
+        return {**result, "results": rows}
+    return csv_response(rows)
+
+
+def csv_response(rows):
     buffer = io.StringIO()
     writer = csv.DictWriter(buffer, fieldnames=CSV_FIELDS)
     writer.writeheader()
-    writer.writerows({key: safe_cell(row[key]) for key in CSV_FIELDS} for row in result["results"])
+    writer.writerows({key: safe_cell(key, row[key]) for key in CSV_FIELDS} for row in rows)
     return Response(
         content="\ufeff" + buffer.getvalue(),
         media_type="text/csv",
