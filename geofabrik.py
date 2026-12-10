@@ -127,17 +127,17 @@ def select_regions(features, lat, lon, radius_km):
 
     remaining = circle
     choices = []
-    candidates = [(region, region.geometry.intersection(circle)) for region in region_candidates if region.parent]
+    candidates = [(region, region.geometry.intersection(circle)) for region in region_candidates]
     while candidates and not remaining.is_empty:
         scored = [(overlap.intersection(remaining).area / region.geometry.area, region, overlap)
                   for region, overlap in candidates if region.geometry.area > 0]
         if not scored:
             break
-        score, best, overlap = max(scored, key=lambda item: item[0])
+        score, best, _ = max(scored, key=lambda item: item[0])
         if not score:
             break
         choices.append(best)
-        remaining = remaining.difference(overlap)
+        remaining = circle.difference(unary_union([region.geometry for region in choices]))
         candidates = [(region, part) for region, part in candidates if region.slug != best.slug]
 
     if remaining.is_empty:

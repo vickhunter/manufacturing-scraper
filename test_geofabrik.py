@@ -32,6 +32,13 @@ class RegionSelectionTests(unittest.TestCase):
         with self.assertRaisesRegex(ExtractError, "fully cover"):
             select_regions(regions, 0, 20, 40)
 
+    def test_combines_top_level_regions_when_no_single_region_covers(self):
+        regions = [
+            feature("north", box(-3, 0, 3, 3), parent=None),
+            feature("south", box(-3, -3, 3, 0), parent=None),
+        ]
+        self.assertEqual({region.slug for region in select_regions(regions, 0, 0, 100)}, {"north", "south"})
+
     def test_splits_search_across_antimeridian(self):
         regions = [
             feature("west", box(-180, -3, -178, 3)),
