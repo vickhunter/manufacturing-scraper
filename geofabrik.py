@@ -2,6 +2,7 @@ import fcntl
 import json
 import math
 import os
+import shutil
 import sqlite3
 import time
 from collections.abc import Callable
@@ -25,6 +26,8 @@ REGION_TTL = 7 * 86400
 CATALOG_TTL = 86400
 EARTH_RADIUS_KM = 6371.0088
 INDEX_VERSION = 1
+GIB = 1024 ** 3
+DISK_RESERVE_BYTES = GIB
 REGION_NAMES = {"n": "node", "w": "way", "r": "relation"}
 Progress = Callable[[str], None]
 
@@ -278,24 +281,73 @@ def index_current(path):
         return False
 
 
-def download(region, path, progress):
-    temporary = path.with_suffix(".part")
+def check_download_space(directory, size, region):
     try:
-        with httpx.stream("GET", region.url, follow_redirects=True, timeout=httpx.Timeout(45, connect=10)) as response:
-            response.raise_for_status()
-            if response.status_code != 200:
-                raise ExtractError(f"Geofabrik returned an incomplete extract for {region.name}.")
-            total = int(response.headers.get("Content-Length") or 0)
-            downloaded = 0
-            reported = 0
-            with temporary.open("wb") as output:
-                for chunk in response.iter_bytes(chunk_size=1024 * 1024):
-                    output.write(chunk)
-                    downloaded += len(chunk)
-                    if time.monotonic() - reported >= 1:
-                        size = f" / {total / 1_000_000:,.0f} MB" if total else ""
-                        progress(f"Downloading {region.name}: {downloaded / 1_000_000:,.0f} MB{size}")
-                        reported = time.monotonic()
+        size_limit = float(os.environ.get("CACHE_MAX_GB", "20"))
+        if not math.isfinite(size_limit) or size_limit <= 0:
+            raise ValueError
+    except ValueError as error:
+        raise ExtractError("CACHE_MAX_GB must be a positive finite number.") from error
+
+    used = 0
+    for path in directory.rglob("*"):
+        try:
+            if path.is_file():
+                used += path.stat().st_size
+        except FileNotFoundError:
+            continue
+    if used + size > size_limit * GIB:
+        raise ExtractError(
+            f"Downloading {region.name} would exceed the {size_limit:g} GB extract cache limit. "
+            "Free cache space or try a smaller search area."
+        )
+    if size + DISK_RESERVE_BYTES > shutil.disk_usage(directory).free:
+        raise ExtractError(
+            f"Not enough free disk space to download {region.name} while leaving 1 GB in reserve. "
+            "Free disk space or try a smaller search area."
+        )
+
+
+def download(region, path, progress, *, directory):
+    temporary = path.with_suffix(".part")
+    with (directory / "downloads.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            progress(f"Waiting to check download space for {region.name}")
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        temporary.unlink(missing_ok=True)
+        download_checked(region, path, temporary, directory, progress)
+
+
+def download_checked(region, path, temporary, directory, progress):
+    try:
+        with httpx.Client(follow_redirects=True, timeout=httpx.Timeout(45, connect=10),
+                          headers={"Accept-Encoding": "identity"}) as client:
+            head = client.head(region.url)
+            head.raise_for_status()
+            length = head.headers.get("Content-Length", "")
+            if head.status_code != 200 or not length.isascii() or not length.isdecimal() or int(length) <= 0:
+                raise ExtractError(f"Could not verify the download size for {region.name}. Try again later.")
+            total = int(length)
+            check_download_space(directory, total, region)
+            with client.stream("GET", str(head.url)) as response:
+                response.raise_for_status()
+                if response.status_code != 200 or response.headers.get("Content-Encoding", "identity") != "identity":
+                    raise ExtractError(f"Geofabrik returned an incomplete extract for {region.name}.")
+                downloaded = 0
+                reported = 0
+                with temporary.open("wb") as output:
+                    for chunk in response.iter_bytes(chunk_size=1024 * 1024):
+                        downloaded += len(chunk)
+                        if downloaded > total:
+                            raise ExtractError(f"The download size changed for {region.name}. Try again later.")
+                        output.write(chunk)
+                        if time.monotonic() - reported >= 1:
+                            progress(f"Downloading {region.name}: {downloaded / 1_000_000:,.0f} MB / {total / 1_000_000:,.0f} MB")
+                            reported = time.monotonic()
+                if downloaded != total:
+                    raise ExtractError(f"The download size changed for {region.name}. Try again later.")
         os.replace(temporary, path)
     except httpx.HTTPError as error:
         raise ExtractError(f"Could not download the {region.name} extract from Geofabrik. Try again later.") from error
@@ -319,7 +371,7 @@ def prepare_index(directory: Path, region: Region, progress: Progress):
         pbf = directory / f"{region.slug}.osm.pbf"
         if not is_recent(pbf, REGION_TTL):
             progress(f"Starting download: {region.name}")
-            download(region, pbf, progress)
+            download(region, pbf, progress, directory=directory)
         progress(f"Indexing {region.name}: reading manufacturing relations")
         temporary = index.with_suffix(".tmp")
         try:

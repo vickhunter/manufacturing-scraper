@@ -4,12 +4,14 @@ import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
+import httpx
 import osmium
 from shapely.geometry import box, mapping
 
-from geofabrik import ExtractError, REGION_TTL, prepare_index, query_indexes, select_regions
+from geofabrik import DISK_RESERVE_BYTES, ExtractError, GIB, REGION_TTL, download, prepare_index, query_indexes, select_regions
 
 
 def feature(slug, geometry, parent="world"):
@@ -81,7 +83,7 @@ class RegionIndexTests(unittest.TestCase):
                     writer.add(obj)
             region, = select_regions([feature("demo", box(-1, -1, 1, 1))], 0, 0, 40)
             progress = []
-            with patch("geofabrik.download", side_effect=lambda region, path, report: shutil.copyfile(fixture, path)) as fetch:
+            with patch("geofabrik.download", side_effect=lambda region, path, report, **kwargs: shutil.copyfile(fixture, path)) as fetch:
                 with ThreadPoolExecutor(max_workers=2) as pool:
                     indexes = list(pool.map(lambda _: prepare_index(root, region, progress.append), range(2)))
                 self.assertEqual(indexes[0], indexes[1])
@@ -98,3 +100,56 @@ class RegionIndexTests(unittest.TestCase):
             self.assertEqual(rows["node"]["tags"]["contact:phone"], "+123")
             self.assertEqual(rows["relation"]["tags"]["email"], "info@example.com")
             self.assertTrue(any("centroids" in message for message in progress))
+
+
+class DownloadBudgetTests(unittest.TestCase):
+    def test_refuses_cache_overflow_low_disk_space_and_unknown_size_before_get(self):
+        cases = (
+            ("100", "0.0000001", 2 * GIB, "extract cache limit"),
+            ("100", "1", DISK_RESERVE_BYTES + 99, "Not enough free disk space"),
+            (None, "1", 2 * GIB, "Could not verify the download size"),
+        )
+        for length, limit, free, error in cases:
+            with self.subTest(error=error), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                (root / "existing.sqlite3").write_bytes(b"x" * 50)
+                region, = select_regions([feature("demo", box(-1, -1, 1, 1))], 0, 0, 40)
+                methods = []
+
+                def upstream(request):
+                    methods.append(request.method)
+                    return httpx.Response(200, headers={"Content-Length": length} if length else {})
+
+                client = httpx.Client(transport=httpx.MockTransport(upstream))
+                target = root / "demo.osm.pbf"
+                with patch("geofabrik.httpx.Client", return_value=client), patch.dict("os.environ", {"CACHE_MAX_GB": limit}), \
+                     patch("geofabrik.shutil.disk_usage", return_value=SimpleNamespace(free=free)):
+                    with self.assertRaisesRegex(ExtractError, error):
+                        download(region, target, lambda message: None, directory=root)
+                self.assertEqual(methods, ["HEAD"])
+                self.assertFalse(target.exists())
+
+    def test_validates_stream_size_against_head_and_replaces_file_only_on_success(self):
+        for content in (b"abc", b"abcd"):
+            with self.subTest(content=content), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                region, = select_regions([feature("demo", box(-1, -1, 1, 1))], 0, 0, 40)
+
+                def upstream(request):
+                    if request.method == "HEAD":
+                        return httpx.Response(200, headers={"Content-Length": "3"})
+                    return httpx.Response(200, content=content)
+
+                client = httpx.Client(transport=httpx.MockTransport(upstream))
+                target = root / "demo.osm.pbf"
+                target.write_bytes(b"previous")
+                with patch("geofabrik.httpx.Client", return_value=client), patch.dict("os.environ", {"CACHE_MAX_GB": "1"}), \
+                     patch("geofabrik.shutil.disk_usage", return_value=SimpleNamespace(free=2 * GIB)):
+                    if content == b"abc":
+                        download(region, target, lambda message: None, directory=root)
+                        self.assertEqual(target.read_bytes(), content)
+                    else:
+                        with self.assertRaisesRegex(ExtractError, "download size changed"):
+                            download(region, target, lambda message: None, directory=root)
+                        self.assertEqual(target.read_bytes(), b"previous")
+                self.assertFalse(target.with_suffix(".part").exists())
