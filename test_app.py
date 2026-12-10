@@ -137,3 +137,12 @@ class SearchTests(unittest.TestCase):
             self.assertEqual(response.status_code, 502)
             self.assertEqual(response.json()["detail"], "Download unavailable")
             overpass.assert_not_called()
+
+    def test_keeps_same_name_sites_at_different_street_addresses(self):
+        elements = [
+            {"type": "node", "id": ref, "lat": 0, "lon": ref * .0001,
+             "tags": {"name": "Factory", "addr:housenumber": address, "addr:street": "Mill Road"}}
+            for ref, address in ((1, "1"), (2, "2"), (3, "1"))
+        ]
+        rows = app.result_rows(elements, 0, 0, 40)
+        self.assertEqual([row["address"] for row in rows], ["1 Mill Road", "2 Mill Road"])

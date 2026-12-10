@@ -167,7 +167,10 @@ def result_rows(elements, lat, lon, radius_km):
 
     unique = {}
     for row in sorted(rows, key=lambda item: item["distance_km"]):
-        key = (" ".join(row["name"].casefold().split()), round(row["lat"], 3), round(row["lon"], 3))
+        key = (
+            " ".join(row["name"].casefold().split()), round(row["lat"], 3), round(row["lon"], 3),
+            " ".join(row["address"].casefold().split()),
+        )
         existing = unique.setdefault(key, row)
         for field in ("address", "phone", "website", "email"):
             existing[field] = existing[field] or row[field]
