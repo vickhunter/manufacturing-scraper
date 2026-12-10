@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Manufacturing Radius</title>
+  <link rel="icon" href="/static/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+  <link rel="stylesheet" href="/static/styles.css">
+  <script defer src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin="anonymous"></script>
+  <script defer src="/static/app.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="frame topbar-inner">
+      <a class="brand" href="/"><img src="/static/icon.svg" alt="" width="30" height="30">Manufacturing Radius</a>
+      <span class="badge"><span></span> OpenStreetMap</span>
+    </div>
+  </header>
+  <main class="frame">
+    <section class="intro">
+      <p class="eyebrow">LOCATION SEARCH</p>
+      <h1>Find manufacturers nearby</h1>
+      <p>Search around any address, city or coordinates to discover mapped manufacturing sites and their available contact details.</p>
+    </section>
+    <section class="panel search-panel" aria-label="Search area">
+      <form id="search">
+        <label>Location<input id="location" name="location" placeholder="e.g. Stuttgart or 45.4642, 9.19" required maxlength="200"></label>
+        <label>Radius <span class="unit">km</span><input id="radius" name="radius_km" type="number" min="1" max="100" step="any" value="40" required></label>
+        <button id="submit" class="primary" type="submit">Search area</button>
+      </form>
+      <p id="status" role="status">Search by place name, address or latitude, longitude.</p>
+    </section>
+    <section class="panel map-panel" aria-labelledby="map-title">
+      <div class="panel-head"><h2 id="map-title">Search map</h2><span id="map-label">No area selected</span></div>
+      <div id="map" aria-label="Manufacturing sites map"></div>
+    </section>
+    <section class="panel results-panel" aria-labelledby="results-title">
+      <div class="panel-head result-head">
+        <h2 id="results-title">Results <span id="count" class="counter">0</span></h2>
+        <div class="actions">
+          <input id="filter" type="search" placeholder="Filter results…" aria-label="Filter results" disabled>
+          <a id="csv" class="button" hidden>Export CSV</a>
+          <a id="json" class="button" hidden download="manufacturing-results.json">JSON</a>
+        </div>
+      </div>
+      <div class="table-wrap" id="table-wrap" hidden>
+        <table>
+          <thead><tr>
+            <th scope="col" data-key="name"><button type="button">Company</button></th>
+            <th scope="col" data-key="category"><button type="button">Category</button></th>
+            <th scope="col" data-key="address"><button type="button">Address</button></th>
+            <th scope="col">Website</th><th scope="col">Phone</th><th scope="col">Email</th>
+            <th scope="col" data-key="distance_km"><button type="button">Distance</button></th>
+          </tr></thead>
+          <tbody id="rows"></tbody>
+        </table>
+      </div>
+      <p class="empty" id="empty">Search an area to see results here.</p>
+    </section>
+  </main>
+  <footer class="frame">
+    <p>Data © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a>. Coverage and contact details depend on what contributors have mapped.</p>
+    <a href="https://app.devin.ai/sessions/a4c06b0841694ca8ab69be01002b99c1">Request changes</a>
+  </footer>
+</body>
+</html>
