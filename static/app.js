@@ -1,39 +1,37 @@
 "use strict";
 
-const byId = (id) => document.getElementById(id);
-const statusLine = byId("status");
-const form = byId("search");
-const submit = byId("submit");
-const filter = byId("filter");
-const csv = byId("csv");
-const json = byId("json");
+const $ = (id) => document.getElementById(id);
+const filter = $("filter"), category = $("category"), scope = $("include-other"), statusLine = $("status");
+const progress = $("search-progress"), matches = $("matches"), picker = $("place-picker");
 const headers = [...document.querySelectorAll("th[data-key]")];
-const number = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 });
+const nf = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 });
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+const contact = ["website", "phone", "email"];
+const searchable = ["name", "category", "address", ...contact];
+const pageSize = 25;
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-let result = null;
-let downloadUrl = null;
-let sortKey = "distance_km";
-let ascending = true;
-let map, markers, circle, origin;
+let result, jobUrl, locationWithMatches, selected;
+let shown = [], page = 0, sort = "distance_km", ascending = true, busy = false;
+let map, markers, icon, circle, origin;
+const markerBySite = new Map();
 
 if (window.L) {
-  map = L.map("map", { worldCopyJump: true, preferCanvas: true }).setView([25, 0], 2);
+  map = L.map("map", { worldCopyJump: true }).setView([25, 0], 2);
   L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
     maxZoom: 19,
     attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
   }).addTo(map);
-  markers = L.layerGroup().addTo(map);
+  markers = (L.markerClusterGroup ? L.markerClusterGroup({ showCoverageOnHover: false }) : L.layerGroup()).addTo(map);
+  icon = L.divIcon({ className: "site-marker", iconSize: [12, 12] });
 } else {
-  const fallback = byId("map");
-  fallback.classList.add("map-fallback");
-  fallback.textContent = "The map could not load. Search and downloads are still available.";
+  $("map").classList.add("map-fallback");
+  $("map").textContent = "The map could not load. Search and downloads are still available.";
 }
 
 function websiteUrl(value) {
   if (!value) return null;
   try {
-    const url = new URL(/^[\w+.-]+:\/\//.test(value) ? value : `https://${value}`);
+    const url = new URL(/^[\w+.-]+:\/\//.test(value) ? value : "https://" + value);
     return ["http:", "https:"].includes(url.protocol) && !url.username && !url.password ? url.href : null;
   } catch {
     return null;
@@ -49,74 +47,150 @@ function externalLink(text, href) {
   return a;
 }
 
-function displayLongitude(lon) {
-  const offset = lon - result.center.lon;
-  return lon - (offset > 180 ? 360 : offset < -180 ? -360 : 0);
+function updateCategories() {
+  const chosen = category.value;
+  const options = [...new Set(scopedRows().map((row) => row.category))].sort(collator.compare);
+  category.replaceChildren(new Option("All categories", ""), ...options.map((option) => new Option(option, option)));
+  category.value = options.includes(chosen) ? chosen : "";
 }
 
-function renderResults() {
-  const all = result?.results ?? [];
-  const term = filter.value.trim().toLocaleLowerCase();
-  const shown = all.filter((row) => !term || ["name", "category", "address", "website", "phone", "email"]
-    .some((key) => row[key].toLocaleLowerCase().includes(term)));
+function scopedRows() {
+  return scope.checked ? result.results : result.results.filter((row) => row.kind === "factory");
+}
+
+function sortRows() {
   shown.sort((a, b) => {
-    const order = sortKey === "distance_km" ? a.distance_km - b.distance_km : collator.compare(a[sortKey], b[sortKey]);
+    if (contact.includes(sort) && !!a[sort] !== !!b[sort]) return a[sort] ? -1 : 1;
+    const order = sort === "distance_km" ? a[sort] - b[sort] : collator.compare(a[sort], b[sort]);
     return ascending ? order : -order;
   });
+  page = 0;
+  renderPage();
+}
 
-  const rows = document.createDocumentFragment();
-  markers?.clearLayers();
-  for (const row of shown) {
+function renderPage() {
+  const rows = document.createDocumentFragment(), start = page * pageSize;
+  for (const row of shown.slice(start, start + pageSize)) {
     const tr = document.createElement("tr");
+    const name = document.createElement("button");
+    name.type = "button";
+    name.className = "row-link";
+    name.textContent = row.name;
+    markSelected(tr, name, row);
+    tr.addEventListener("click", (event) => {
+      if (!event.target.closest("a")) focusMarker(row);
+    });
     const website = websiteUrl(row.website);
-    const cells = [
-      externalLink(row.name, row.osm_url), row.category, row.address,
-      website ? externalLink(row.website, website) : row.website, row.phone, row.email,
-      `${number.format(row.distance_km)} km`,
-    ];
-    for (const value of cells) {
+    for (const value of [map ? name : externalLink(row.name, row.osm_url), row.category, row.address,
+      website ? externalLink(row.website, website) : row.website, row.phone, row.email, nf.format(row.distance_km) + " km"]) {
       const td = tr.insertCell();
       if (value instanceof Node) td.append(value);
       else td.textContent = value || "—";
     }
     rows.append(tr);
-
-    if (markers) {
-      const popup = document.createElement("div");
-      popup.append(externalLink(row.name, row.osm_url), document.createElement("br"), `${row.category} · ${number.format(row.distance_km)} km`);
-      L.circleMarker([row.lat, displayLongitude(row.lon)], {
-        radius: 5, color: "#245fb9", fillColor: "#317cff", weight: 1, fillOpacity: .8,
-      }).bindPopup(popup).addTo(markers);
-    }
   }
-  byId("rows").replaceChildren(rows);
-  byId("count").textContent = shown.length === all.length ? number.format(all.length) : `${number.format(shown.length)} / ${number.format(all.length)}`;
-  byId("table-wrap").hidden = !shown.length;
-  const empty = byId("empty");
-  empty.hidden = !!shown.length;
-  empty.textContent = !result ? "Search an area to see results here."
-    : !all.length ? "No mapped manufacturing sites found. Try a different location or a larger radius."
-    : "No results match your filter.";
+  $("rows").replaceChildren(rows);
+  $("table-wrap").scrollTop = 0;
+  $("pagination").hidden = !shown.length;
+  $("previous").disabled = page === 0;
+  $("next").disabled = start + pageSize >= shown.length;
+  $("page-status").textContent = shown.length
+    ? nf.format(start + 1) + "–" + nf.format(Math.min(start + pageSize, shown.length)) + " of " + nf.format(shown.length) : "";
   for (const th of headers) {
-    if (th.dataset.key === sortKey) th.setAttribute("aria-sort", ascending ? "ascending" : "descending");
+    if (th.dataset.key === sort) th.setAttribute("aria-sort", ascending ? "ascending" : "descending");
     else th.removeAttribute("aria-sort");
   }
 }
 
+function markSelected(tr, name, row) {
+  tr.dataset.selected = String(row.osm_url === selected);
+  name.setAttribute("aria-pressed", tr.dataset.selected);
+}
+
+function focusRow(row) {
+  const index = shown.indexOf(row);
+  if (index < 0) return;
+  selected = row.osm_url;
+  page = Math.floor(index / pageSize);
+  renderPage();
+  $("rows").rows[index % pageSize].scrollIntoView({ block: "nearest", inline: "nearest" });
+}
+
+function focusMarker(row) {
+  const marker = markerBySite.get(row.osm_url);
+  if (!marker) return;
+  selected = row.osm_url;
+  for (const tr of $("rows").rows) {
+    markSelected(tr, tr.querySelector(".row-link"), shown[page * pageSize + tr.sectionRowIndex]);
+  }
+  const open = () => {
+    if (selected !== row.osm_url || markerBySite.get(selected) !== marker) return;
+    marker.openPopup();
+    $("map").scrollIntoView({ block: "nearest" });
+  };
+  if (markers.zoomToShowLayer) markers.zoomToShowLayer(marker, open);
+  else {
+    map.panTo(marker.getLatLng());
+    open();
+  }
+}
+
+function renderMarkers() {
+  if (!markers) return;
+  markers.clearLayers();
+  markerBySite.clear();
+  const layers = shown.map((row) => {
+    const offset = row.lon - result.center.lon;
+    const lon = row.lon - (offset > 180 ? 360 : offset < -180 ? -360 : 0);
+    const marker = L.marker([row.lat, lon], { icon, title: row.name, alt: row.name });
+    marker.bindPopup(() => {
+      const popup = document.createElement("div");
+      popup.append(externalLink(row.name, row.osm_url), document.createElement("br"),
+        row.category + " · " + nf.format(row.distance_km) + " km");
+      return popup;
+    });
+    marker.on("click", () => focusRow(row));
+    markerBySite.set(row.osm_url, marker);
+    return marker;
+  });
+  if (markers.addLayers) markers.addLayers(layers);
+  else for (const layer of layers) markers.addLayer(layer);
+}
+
+function applyFilters() {
+  if (!result) return;
+  const base = scopedRows(), term = filter.value.trim().toLocaleLowerCase();
+  shown = base.filter((row) => (!category.value || category.value === row.category) && (!term || row.searchText.includes(term)));
+  if (!shown.some((row) => row.osm_url === selected)) selected = null;
+  const count = nf.format(shown.length);
+  $("count").textContent = shown.length === base.length ? count : count + " / " + nf.format(base.length);
+  for (const format of ["csv", "json"]) {
+    const filtered = term || category.value || base.length !== result.results.length;
+    $(format).textContent = "Export " + format.toUpperCase() + (filtered ? " (" + count + ")" : "");
+  }
+  $("table-wrap").hidden = !shown.length;
+  $("empty").hidden = !!shown.length;
+  $("empty").textContent = base.length ? "No results match your filters."
+    : "No manufacturing sites in this scope. Try including workshops and industrial zones or expanding the radius.";
+  const excluded = result.results.length - base.length;
+  $("scope-detail").textContent = excluded ? nf.format(excluded) + " workshops and industrial sites hidden" : "";
+  sortRows();
+  renderMarkers();
+}
+
 function renderArea() {
   const { center, radius_km: radius, source } = result;
-  byId("map-label").textContent = `${center.label} · ${number.format(radius)} km radius`;
-  byId("source").textContent = source;
+  $("map-label").textContent = center.label + " · " + nf.format(radius) + " km radius";
+  $("source").textContent = source;
   if (!map) return;
   circle?.remove();
   origin?.remove();
-  const position = [center.lat, center.lon];
-  circle = L.circle(position, {
+  circle = L.circle([center.lat, center.lon], {
     radius: radius * 1000, color: "#317cff", weight: 2, fillOpacity: .08, interactive: false,
   }).addTo(map);
   const label = document.createElement("span");
   label.textContent = center.label;
-  origin = L.circleMarker(position, { radius: 6, color: "#172436", fillColor: "#fff", fillOpacity: 1 })
+  origin = L.circleMarker([center.lat, center.lon], { radius: 6, color: "#172436", fillColor: "#fff", fillOpacity: 1 })
     .bindPopup(label).addTo(map);
   map.fitBounds(circle.getBounds(), { padding: [16, 16], maxZoom: 15 });
 }
@@ -127,58 +201,139 @@ async function readResponse(response) {
   return data;
 }
 
-form.addEventListener("submit", async (event) => {
-  event.preventDefault();
-  const location = byId("location").value.trim();
+function setBusy(active) {
+  busy = active;
+  for (const id of ["submit", "location", "radius", "matches", "use-match"]) $(id).disabled = active;
+  $("submit").textContent = active ? "Searching…" : "Search area";
+  progress.hidden = !active;
+  progress.removeAttribute("value");
+}
+
+function reportError(error) {
+  statusLine.dataset.error = "true";
+  statusLine.textContent = error.message + (result ? " The last successful search is still shown." : "");
+}
+
+async function pollJob(url) {
+  let failures = 0;
+  for (;;) {
+    let state;
+    try {
+      const response = await fetch(url, { cache: "no-store", signal: AbortSignal.timeout(15000) });
+      if ([502, 503, 504].includes(response.status) && !response.headers.get("Content-Type")?.includes("application/json")) {
+        throw new TypeError("Gateway unavailable");
+      }
+      state = await readResponse(response);
+    } catch (error) {
+      if (!(error instanceof TypeError) && error.name !== "TimeoutError") throw error;
+      if (++failures > 8) throw new Error("Could not reconnect to the search. The background job may still be running.");
+      statusLine.textContent = "Connection interrupted. Retrying the same search…";
+      await pause(Math.min(15000, 1000 * 2 ** (failures - 1)));
+      continue;
+    }
+    failures = 0;
+    if (state.stage === "done") return state.result;
+    statusLine.textContent = state.message;
+    const size = /^Downloading .+: ([\d,]+) MB \/ ([\d,]+) MB$/.exec(state.message);
+    if (size) {
+      progress.max = Number(size[2].replaceAll(",", "")) || 1;
+      progress.value = Number(size[1].replaceAll(",", ""));
+    } else {
+      progress.removeAttribute("value");
+    }
+    await pause(1000);
+  }
+}
+
+async function submitSearch() {
+  if (busy) return;
+  const location = $("location").value.trim();
   if (!location) {
-    statusLine.textContent = "Enter a place, address or lat, lon coordinates.";
-    statusLine.dataset.error = "true";
+    reportError(new Error("Enter a place, address or lat, lon coordinates."));
     return;
   }
-  submit.disabled = true;
-  submit.textContent = "Searching…";
+  setBusy(true);
   statusLine.dataset.error = "false";
-  statusLine.textContent = "Starting search. A new region may take several minutes to download and index.";
+  let showPicker = false;
   try {
-    const job = await readResponse(await fetch("/api/search", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ location, radius_km: byId("radius").valueAsNumber }),
-    }));
-    const jobUrl = `/api/search/${job.job_id}`;
-    let status = await readResponse(await fetch(jobUrl, { cache: "no-store" }));
-    while (status.stage !== "done") {
-      statusLine.textContent = `${status.message}…`;
-      await pause(1000);
-      status = await readResponse(await fetch(jobUrl, { cache: "no-store" }));
+    if (locationWithMatches !== location) {
+      statusLine.textContent = "Looking up location matches…";
+      const { candidates } = await readResponse(await fetch("/api/locations?" + new URLSearchParams({ location })));
+      if (candidates.length > 1) {
+        locationWithMatches = location;
+        matches.replaceChildren(...candidates.map((place, index) => new Option(place.label, index)));
+        picker.hidden = false;
+        showPicker = true;
+        statusLine.textContent = "Multiple locations matched. Choose the one to search.";
+        return;
+      }
     }
-    const data = status.result;
-    result = data;
+    statusLine.textContent = "Starting search. A new region may take several minutes to prepare.";
+    const job = await readResponse(await fetch("/api/search", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ location, radius_km: $("radius").valueAsNumber,
+        candidate: locationWithMatches === location ? Number(matches.value) : 0 }),
+    }));
+    const url = "/api/search/" + job.job_id;
+    result = await pollJob(url);
+    jobUrl = url;
+    selected = null;
+    for (const row of result.results) row.searchText = searchable.map((key) => row[key].toLocaleLowerCase()).join("\n");
     filter.value = "";
-    filter.disabled = false;
-    if (downloadUrl) URL.revokeObjectURL(downloadUrl);
-    downloadUrl = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: "application/json" }));
-    json.href = downloadUrl;
-    csv.href = `${jobUrl}?format=csv`;
-    json.hidden = csv.hidden = false;
+    category.value = "";
+    filter.disabled = category.disabled = false;
+    $("csv").hidden = $("json").hidden = false;
+    updateCategories();
     renderArea();
-    renderResults();
-    const count = data.results.length;
-    statusLine.textContent = `Found ${number.format(count)} mapped ${count === 1 ? "site" : "sites"} within ${number.format(data.radius_km)} km.`;
+    applyFilters();
+    statusLine.textContent = "Search complete · " + nf.format(result.radius_km) + " km around " + result.center.label;
   } catch (error) {
-    statusLine.dataset.error = "true";
-    statusLine.textContent = `${error.message}${result ? " The last successful search is still shown." : ""}`;
+    reportError(error);
   } finally {
-    submit.disabled = false;
-    submit.textContent = "Search area";
+    setBusy(false);
+    if (showPicker) matches.focus();
   }
-});
+}
 
-filter.addEventListener("input", renderResults);
+async function download(format) {
+  $(format).disabled = true;
+  try {
+    const response = await fetch(jobUrl + "/export?format=" + format, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sites: shown.map((row) => row.osm_url) }),
+    });
+    if (!response.ok) await readResponse(response);
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(await response.blob());
+    link.download = "manufacturing-results." + format;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  } catch (error) {
+    reportError(error);
+  } finally {
+    $(format).disabled = false;
+  }
+}
+
+$("search").addEventListener("submit", (event) => {
+  event.preventDefault();
+  submitSearch();
+});
+$("use-match").addEventListener("click", () => $("search").requestSubmit());
+$("location").addEventListener("input", () => { picker.hidden = true; locationWithMatches = null; });
+for (const format of ["csv", "json"]) $(format).addEventListener("click", () => download(format));
+scope.addEventListener("change", () => {
+  if (result) updateCategories();
+  applyFilters();
+});
+filter.addEventListener("input", applyFilters);
+category.addEventListener("change", applyFilters);
+$("previous").addEventListener("click", () => { page -= 1; renderPage(); });
+$("next").addEventListener("click", () => { page += 1; renderPage(); });
 for (const th of headers) {
   th.querySelector("button").addEventListener("click", () => {
-    ascending = sortKey !== th.dataset.key || !ascending;
-    sortKey = th.dataset.key;
-    renderResults();
+    ascending = sort !== th.dataset.key || !ascending;
+    sort = th.dataset.key;
+    sortRows();
   });
 }
