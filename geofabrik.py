@@ -307,6 +307,7 @@ def prepare_index(directory: Path, region: Region, progress: Progress):
     index = directory / f"{region.slug}.v{INDEX_VERSION}.sqlite3"
     if index_current(index):
         return index
+    index.parent.mkdir(parents=True, exist_ok=True)
     with (directory / f"{region.slug}.lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

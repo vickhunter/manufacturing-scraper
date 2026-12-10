@@ -41,6 +41,16 @@ class RegionSelectionTests(unittest.TestCase):
 
 
 class RegionIndexTests(unittest.TestCase):
+    def test_creates_cache_parents_for_nested_region(self):
+        with tempfile.TemporaryDirectory() as path:
+            root = Path(path)
+            region, = select_regions([feature("us/texas", box(-1, -1, 1, 1))], 0, 0, 40)
+            with patch("geofabrik.download", side_effect=ExtractError("Stop before downloading")) as fetch:
+                with self.assertRaisesRegex(ExtractError, "Stop before downloading"):
+                    prepare_index(root, region, lambda message: None)
+            self.assertEqual(fetch.call_args.args[1], root / "us/texas.osm.pbf")
+            self.assertTrue((root / "us/texas.lock").exists())
+
     def test_indexes_named_nodes_way_centroids_and_relation_centroids_once(self):
         with tempfile.TemporaryDirectory() as path:
             root = Path(path)
