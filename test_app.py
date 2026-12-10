@@ -211,6 +211,7 @@ class SearchTests(unittest.TestCase):
             {"name": "Tailor", "craft": "tailor", "product": "clothing"},
             {"name": "Scrap", "industrial": "scrap_yard"},
             {"name": "Food plant", "product": "cheese"},
+            {"name": "Electronics repair", "craft": "electronics_repair", "product": "phone;tablet"},
         ]
         elements = [
             {"type": "node", "id": ref, "lat": 0, "lon": ref * .001, "tags": value}
@@ -219,6 +220,7 @@ class SearchTests(unittest.TestCase):
         rows = app.result_rows(elements, 0, 0, 40)
         self.assertEqual([(row["name"], row["kind"]) for row in rows], [
             ("Works 4", "factory"), ("Tailor", "craft"), ("Scrap", "industrial_zone"), ("Food plant", "factory"),
+            ("Electronics repair", "craft"),
         ])
         self.assertEqual(rows[0]["website"], "https://example.com")
 

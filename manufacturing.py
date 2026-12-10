@@ -44,7 +44,8 @@ def site_kind(tags):
         return "industrial_zone"
     if tags.get("man_made") == "works" or industrial in FACTORY_INDUSTRIES or tags.get("building") in {"manufacture", "factory"}:
         return "factory"
-    if tags.get("craft") in CRAFT_TYPES:
+    craft = tags.get("craft", "")
+    if craft in CRAFT_TYPES or craft.endswith("_repair"):
         return "craft"
     if tags.get("product", "").strip().lower() not in {"", "yes", "no"} and not tags.get("shop"):
         return "factory"
