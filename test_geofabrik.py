@@ -103,6 +103,43 @@ class RegionIndexTests(unittest.TestCase):
 
 
 class DownloadBudgetTests(unittest.TestCase):
+    def test_refresh_budgets_net_growth_but_requires_space_for_staging(self):
+        cases = (
+            (20, 2 * GIB, None),
+            (40, 2 * GIB, "extract cache limit"),
+            (20, DISK_RESERVE_BYTES + 59, "Not enough free disk space"),
+        )
+        for other_size, free, error in cases:
+            with self.subTest(error=error), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                region, = select_regions([feature("demo", box(-1, -1, 1, 1))], 0, 0, 40)
+                target = root / "demo.osm.pbf"
+                target.write_bytes(b"x" * 70)
+                (root / "demo.v1.sqlite3").write_bytes(b"x" * 20)
+                (root / "other.osm.pbf").write_bytes(b"x" * other_size)
+                content = b"y" * 60
+                methods = []
+
+                def upstream(request):
+                    methods.append(request.method)
+                    if request.method == "HEAD":
+                        return httpx.Response(200, headers={"Content-Length": str(len(content))})
+                    return httpx.Response(200, content=content)
+
+                client = httpx.Client(transport=httpx.MockTransport(upstream))
+                with patch("geofabrik.httpx.Client", return_value=client), \
+                     patch.dict("os.environ", {"CACHE_MAX_GB": str(110 / GIB)}), \
+                     patch("geofabrik.shutil.disk_usage", return_value=SimpleNamespace(free=free)):
+                    if error:
+                        with self.assertRaisesRegex(ExtractError, error):
+                            download(region, target, lambda message: None, directory=root)
+                        self.assertEqual(methods, ["HEAD"])
+                        self.assertEqual(target.read_bytes(), b"x" * 70)
+                    else:
+                        download(region, target, lambda message: None, directory=root)
+                        self.assertEqual(methods, ["HEAD", "GET"])
+                        self.assertEqual(target.read_bytes(), content)
+
     def test_refuses_cache_overflow_low_disk_space_and_unknown_size_before_get(self):
         cases = (
             ("100", "0.0000001", 2 * GIB, "extract cache limit"),

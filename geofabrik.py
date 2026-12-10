@@ -281,7 +281,7 @@ def index_current(path):
         return False
 
 
-def check_download_space(directory, size, region):
+def check_download_space(directory, size, region, replacing):
     try:
         size_limit = float(os.environ.get("CACHE_MAX_GB", "20"))
         if not math.isfinite(size_limit) or size_limit <= 0:
@@ -292,7 +292,7 @@ def check_download_space(directory, size, region):
     used = 0
     for path in directory.rglob("*"):
         try:
-            if path.is_file():
+            if path != replacing and path.is_file():
                 used += path.stat().st_size
         except FileNotFoundError:
             continue
@@ -330,7 +330,7 @@ def download_checked(region, path, temporary, directory, progress):
             if head.status_code != 200 or not length.isascii() or not length.isdecimal() or int(length) <= 0:
                 raise ExtractError(f"Could not verify the download size for {region.name}. Try again later.")
             total = int(length)
-            check_download_space(directory, total, region)
+            check_download_space(directory, total, region, replacing=path)
             with client.stream("GET", str(head.url)) as response:
                 response.raise_for_status()
                 if response.status_code != 200 or response.headers.get("Content-Encoding", "identity") != "identity":
